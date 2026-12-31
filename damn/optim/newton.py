@@ -9,24 +9,22 @@ MAX_BYTES = 2**30  # target for the largest array of one block of fits, without 
 
 def fit_poisson_glm_newton(X, Y, alpha=0.0, gradient_tol=1e-8, max_iter=50, device=None, raise_on_failure=True):
     """
-    Fit ridge Poisson GLMs to their optimum with Newton steps, for every target at once.
+    Fit ridge Poisson GLMs with Newton steps, for all targets and a grid of alphas at once.
 
     The objective, and so the meaning of alpha, is that of fit_poisson_glm_lbfgs: the loss is a
     mean over time bins AND targets, but the penalty is a sum over targets. For one target this is
     sklearn's PoissonRegressor with alpha_sklearn = 2 * n_targets * alpha.
 
-    All fits share one copy of X on the device. The time grows with the square of the number of
-    features: for one alpha, L-BFGS is about as fast at 400 columns and faster above that.
+    Each fit needs a p x p Hessian, so L-BFGS can be faster and needs less memory on a wide design.
 
     Args:
         X: (T, p) design matrix without an intercept column
         Y: (T, N) or (T,) spike counts
         alpha: L2 penalty; a scalar or one value per target, as in fit_poisson_glm_lbfgs.
             A 2D array (n_alphas, 1) or (n_alphas, N) is a grid, and all of it is fit in one call.
-        gradient_tol: largest allowed entry of the gradient of each target's own mean loss plus
-            penalty. This is not the tol of the other optimizers, which is a change of the loss.
-            It is absolute: use a smaller value for very small values in X, and a larger one for very large
-            values (a column with a standard deviation in the thousands).
+        gradient_tol: largest allowed gradient entry of each target's mean loss plus penalty (not
+            the tol of the other optimizers, which is a change of the loss). It is absolute, so
+            rescale columns with very small or very large values.
         raise_on_failure: if False, print a warning and return NaN for a fit that does not converge
 
     Returns:
@@ -73,72 +71,71 @@ def fit_poisson_glm_newton(X, Y, alpha=0.0, gradient_tol=1e-8, max_iter=50, devi
     penalty = torch.from_numpy(2 * N * alphas).to(device).reshape(1, -1).repeat(p + 1, 1)
     penalty[-1] = 0
 
-    def evaluate(w, fits, hessian=False):
-        """Loss and gradient of some fits; or, with hessian=True, their Hessians."""
+    def design(start):
+        """Rows start:start+chunk in float64, centered, with a column of ones for the intercept."""
+        c = x[start : start + chunk].double() - center
+        return torch.cat([c, torch.ones(len(c), 1, **f64)], 1)
+
+    def loss_and_gradient(w, fits):
         loss, gradient = torch.zeros(len(fits), **f64), torch.zeros(p + 1, len(fits), **f64)
-        H = torch.zeros(len(fits), p + 1, p + 1, **f64) if hessian else None
-        precise = exact[fits].tolist()
         for start in range(0, T, chunk):
-            rows = slice(start, start + chunk)
-            c = x[rows].double() - center
-            c = torch.cat([c, torch.ones(len(c), 1, **f64)], 1)
+            c = design(start)
             eta = c @ w
             mu = torch.exp(eta)
-            if H is not None:
-                c32, root = c.float(), mu.sqrt()
-                for k in range(len(fits)):
-                    r = c * root[:, k, None] if precise[k] else c32 * root[:, k, None].float()
-                    H[k] += r.T @ r
-                continue
-            t = y[rows][:, target[fits]]
+            t = y[start : start + chunk][:, target[fits]]
             loss += (mu - t * eta).sum(0)
             gradient += c.T @ (mu - t)
-        if H is not None:
-            return H / T
         pen = penalty[:, fits]
         return loss / T + 0.5 * (pen * w * w).sum(0), gradient / T + pen * w
 
+    def hessians(w, fits):
+        H = torch.zeros(len(fits), p + 1, p + 1, **f64)
+        for start in range(0, T, chunk):
+            c = design(start)
+            c32, root = c.float(), torch.exp(c @ w).sqrt()
+            for k, double in enumerate(hessian64[fits].tolist()):
+                r = c * root[:, k, None] if double else c32 * root[:, k, None].float()
+                H[k] += r.T @ r
+        H /= T
+        H.diagonal(dim1=1, dim2=2).add_(penalty[:, fits].T)
+        H.diagonal(dim1=1, dim2=2)[:, :-1] += constant.double()  # weight 0 for a constant column
+        return H
+
     w = torch.zeros(p + 1, len(target), **f64)
     w[-1] = torch.log(y.mean(0))[target]
-    size = 8 * max((p + 1) ** 2, min(T, chunk))
     # The gradient is always float64. A float32 Hessian is faster and only costs steps, but on an
-    # ill-conditioned design its step can fail: that fit then gets a float64 Hessian.
-    exact = torch.zeros(len(target), dtype=torch.bool, device=device)
-    stuck = exact.clone()
+    # ill-conditioned design its step can fail: that fit then gets a float64 Hessian, and if that
+    # fails too, the fit is given up.
+    hessian64 = torch.zeros(len(target), dtype=torch.bool, device=device)
+    gave_up = hessian64.clone()
     failed = []
+    size = 8 * max((p + 1) ** 2, min(T, chunk))
     for block in torch.arange(len(target), device=device).split(max(1, MAX_BYTES // size)):
         v = w[:, block]
-        loss, gradient = evaluate(v, block)
+        loss, gradient = loss_and_gradient(v, block)
         for _ in range(max_iter):
-            left = torch.nonzero(~(gradient.abs().amax(0) <= gradient_tol) & ~stuck[block])[:, 0]  # a NaN is left
-            if len(left) == 0:
+            active = torch.nonzero(~(gradient.abs().amax(0) <= gradient_tol) & ~gave_up[block])[:, 0]  # a NaN is active
+            if len(active) == 0:
                 break
-            H = evaluate(v[:, left], block[left], hessian=True)
-            H.diagonal(dim1=1, dim2=2).add_(penalty[:, block[left]].T)
-            H.diagonal(dim1=1, dim2=2)[:, :-1] += constant.double()  # weight 0 for a constant column
-            L, info = torch.linalg.cholesky_ex(H)
-            del H
-            bad = block[left[info != 0]]
-            stuck[bad], exact[bad] = exact[bad], True
-            left, L = left[info == 0], L[info == 0]
-            if len(left) == 0:
-                continue
-            g = gradient[:, left]
+            L, info = torch.linalg.cholesky_ex(hessians(v[:, active], block[active]))
+            g = gradient[:, active]
             step = -torch.cholesky_solve(g.T[..., None], L)[..., 0].T
-            slope, scale = (g * step).sum(0), 1.0
-            todo = torch.arange(len(left), device=device)
-            for _ in range(30):  # halve the step of a fit until its loss falls
-                k = left[todo]
-                trial = v[:, k] + scale * step[:, todo]
-                new_loss, new_gradient = evaluate(trial, block[k])
-                # the last term is the rounding of the loss near the optimum
-                good = new_loss <= loss[k] + 1e-4 * scale * slope[todo] + 1e-14 * loss[k].abs()
-                v[:, k[good]], loss[k[good]], gradient[:, k[good]] = trial[:, good], new_loss[good], new_gradient[:, good]
-                todo, scale = todo[~good], scale / 2
+            slope = (g * step).sum(0)
+            stepped = torch.zeros_like(info, dtype=torch.bool)
+            for halving in range(30):  # halve the step of a fit until its loss falls
+                todo = torch.nonzero((info == 0) & ~stepped)[:, 0]
                 if len(todo) == 0:
                     break
-            bad = block[left[todo]]
-            stuck[bad], exact[bad] = exact[bad], True
+                k, scale = active[todo], 0.5**halving
+                trial = v[:, k] + scale * step[:, todo]
+                new_loss, new_gradient = loss_and_gradient(trial, block[k])
+                # the last term is the rounding of the loss near the optimum
+                good = new_loss <= loss[k] + 1e-4 * scale * slope[todo] + 1e-14 * loss[k].abs()
+                done = k[good]
+                v[:, done], loss[done], gradient[:, done] = trial[:, good], new_loss[good], new_gradient[:, good]
+                stepped[todo[good]] = True
+            bad = block[active[~stepped]]  # no Cholesky factor, or no step that lowers the loss
+            gave_up[bad], hessian64[bad] = hessian64[bad], True
         w[:, block] = v
         failed += block[~(gradient.abs().amax(0) <= gradient_tol)].tolist()
     if failed:

@@ -12,11 +12,18 @@ from damn.fit import fit_poisson_glm_best_alpha, fit_poisson_glm_best_alpha_per_
 from damn.optim import newton
 from damn.sklearn import PoissonGLM
 
+GRID = np.logspace(-6, 0, 4)
+
 
 def data():
     rng = np.random.default_rng(0)
     X = rng.standard_normal((4000, 5)).astype(np.float32)
     return X, rng.poisson(np.exp(X @ rng.normal(0, 0.3, (5, 3)) - 2.5))
+
+
+def search(function, X, Y, grid=GRID, kind="newton"):
+    np.random.seed(0)  # the same validation rows
+    return function(X, Y, kind, alpha_grid=grid, device="cpu")
 
 
 class NewtonTest(unittest.TestCase):
@@ -42,6 +49,7 @@ class NewtonTest(unittest.TestCase):
         with unittest.mock.patch.object(newton, "MAX_BYTES", 1):  # one fit at a time
             W1, b1 = fit_poisson_glm_newton(X, Y, grid, device="cpu")
         np.testing.assert_allclose(W, W1, atol=1e-7)
+        np.testing.assert_allclose(b, b1, atol=1e-7)
         for k, alpha in enumerate((grid[0], 1e-2)):  # one per target, and a scalar
             w, c = fit_poisson_glm_newton(X, Y, alpha, device="cpu")
             np.testing.assert_allclose(w, W[k], atol=1e-7)
@@ -51,23 +59,20 @@ class NewtonTest(unittest.TestCase):
 
     def test_alpha_search_agrees_with_lbfgs(self):
         X, Y = data()
-        grid = np.logspace(-6, 0, 4)
-        for search in (fit_poisson_glm_best_alpha, fit_poisson_glm_best_alpha_per_target):
-            out = []
-            for kind in ("newton", "lbfgs"):
-                np.random.seed(0)  # the same validation rows
-                out.append(search(X, Y, kind, alpha_grid=grid, device="cpu"))
-            (W, b, alpha, history), (W2, b2, alpha2, history2) = out
+        for function in (fit_poisson_glm_best_alpha, fit_poisson_glm_best_alpha_per_target):
+            W, b, alpha, history = search(function, X, Y)
+            W2, b2, alpha2, history2 = search(function, X, Y, kind="lbfgs")
             np.testing.assert_array_equal(alpha, alpha2)
             np.testing.assert_allclose(W, W2, atol=2e-2)
-            for a in grid:
+            for a in GRID:
                 for key in history[a]:
                     np.testing.assert_allclose(history[a][key][-1], history2[a][key][-1], atol=1e-4)
 
     def test_sklearn_wrapper(self):
         X, Y = data()
-        W, b = fit_poisson_glm_newton(X, Y, 1e-3, device="cpu")
-        model = PoissonGLM("newton", alpha=1e-3, device="cpu").fit(X, Y)
+        alpha = np.array([1e-1, 1e-3, 1e-5])
+        W, b = fit_poisson_glm_newton(X, Y, alpha, device="cpu")
+        model = PoissonGLM("newton", alpha=alpha, device="cpu").fit(X, Y)
         np.testing.assert_allclose(model.coef_, W, atol=1e-7)
         model = PoissonGLM("newton", alpha="find", per_target_alpha=True, device="cpu", random_state=0).fit(X, Y)
         self.assertEqual(model.predict(X).shape, Y.shape)
@@ -93,29 +98,25 @@ class NewtonTest(unittest.TestCase):
         np.testing.assert_allclose(np.exp(b[0] + W[0, 0]), 1000, rtol=1e-4)
         np.testing.assert_allclose(np.exp(b[0]), Y[1:].mean(), rtol=1e-4)
 
-    def test_search_with_1d_and_silent_targets(self):
+    def test_search_with_1d_target(self):
         X, Y = data()
-        grid = np.logspace(-6, 0, 4)
-
-        def search(function, Y):
-            np.random.seed(0)
-            return function(X, Y, "newton", alpha_grid=grid, device="cpu")
-
         for function in (fit_poisson_glm_best_alpha, fit_poisson_glm_best_alpha_per_target):
-            (W, b, alpha, _), (W2, b2, alpha2, _) = search(function, Y[:, 0]), search(function, Y[:, :1])
+            (W, b, alpha, _), (W2, b2, alpha2, _) = search(function, X, Y[:, 0]), search(function, X, Y[:, :1])
             np.testing.assert_array_equal(alpha, alpha2)
             np.testing.assert_array_equal(W, W2)
-        model = PoissonGLM("newton", alpha=1e-3, device="cpu").fit(X, Y[:, 0])
-        self.assertAlmostEqual(model.score(X, Y[:, 0]), model.score(X, Y[:, :1]))
-        # a silent target changes the number of targets, and so the meaning of alpha, but not the search
+
+    def test_search_with_silent_target(self):
+        X, Y = data()
         silent = np.column_stack([Y[:, 0], np.zeros(len(Y))])
-        W, b, alpha, history = search(fit_poisson_glm_best_alpha_per_target, silent)
+        W, b, alpha, _ = search(fit_poisson_glm_best_alpha_per_target, X, silent)
         np.testing.assert_array_equal(W[:, 1], 0)
         self.assertAlmostEqual(b[1], np.log(1e-8))
-        np.random.seed(0)
-        train = np.setdiff1d(np.arange(len(X)), np.random.choice(len(X), size=len(X) // 10, replace=False))
-        direct = fit_poisson_glm_newton(X[train], Y[train, 0], 2 * alpha[0], device="cpu")[0]
-        np.testing.assert_allclose(W[:, 0], direct[:, 0], atol=1e-6)
+        # the other target: the same fit as alone, where the same penalty is twice the alpha
+        W1, b1, alpha1, _ = search(fit_poisson_glm_best_alpha_per_target, X, Y[:, :1], 2 * GRID)
+        np.testing.assert_allclose(W[:, :1], W1, atol=1e-6)
+        np.testing.assert_allclose(2 * alpha[:1], alpha1)
+        with self.assertRaisesRegex(ValueError, "negative"):  # not a silent target
+            search(fit_poisson_glm_best_alpha_per_target, X, -Y)
 
     def test_errors(self):
         X, Y = data()

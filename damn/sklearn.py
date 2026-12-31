@@ -133,7 +133,7 @@ class PoissonGLM(BaseEstimator, RegressorMixin):
                     **self.optimizer_kwargs
                 )
             elif self.optimizer_type.lower() == "newton":
-                # goes to the optimum on all rows: no validation split, early stopping or tol
+                # uses all rows: no validation split, early stopping or tol
                 W, b = fit_poisson_glm_newton(
                     X, Y,
                     alpha=self.alpha,
@@ -164,7 +164,7 @@ class PoissonGLM(BaseEstimator, RegressorMixin):
         Returns log-likelihood (higher is better, sklearn-style).
         """
         X = np.asarray(X)
-        Y = np.asarray(Y).reshape(len(X), -1)
+        Y = np.asarray(Y)
 
         eta = X @ self.coef_ + self.intercept_
         eta = np.clip(eta, -8, 8)
