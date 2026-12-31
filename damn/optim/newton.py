@@ -16,7 +16,7 @@ def fit_poisson_glm_newton(X, Y, alpha=0.0, gradient_tol=1e-8, max_iter=50, devi
     sklearn's PoissonRegressor with alpha_sklearn = 2 * n_targets * alpha.
 
     All fits share one copy of X on the device. The time grows with the square of the number of
-    features, so this is for designs with up to about a thousand columns.
+    features: for one alpha, L-BFGS is about as fast at 400 columns and faster above that.
 
     Args:
         X: (T, p) design matrix without an intercept column
