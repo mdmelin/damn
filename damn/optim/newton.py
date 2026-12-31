@@ -3,11 +3,11 @@ import torch
 
 from .common import resolve_torch_device
 
-GPU_ROWS, CPU_ROWS = 65536, 512  # rows in float64 at one time; on a CPU they must fit in the cache
-MAX_BYTES = 2**30  # largest array of one block of fits; the peak is about five times this
+GPU_ROWS, CPU_ROWS = 65536, 1024  # rows in float64 at one time; on a CPU, small blocks stay in the cache
+MAX_BYTES = 2**30  # target for the largest array of one block of fits, without X and Y
 
 
-def fit_poisson_glm_newton(X, Y, alpha=0.0, gradient_tol=1e-8, max_iter=50, device=None):
+def fit_poisson_glm_newton(X, Y, alpha=0.0, gradient_tol=1e-8, max_iter=50, device=None, raise_on_failure=True):
     """
     Fit ridge Poisson GLMs to their optimum with Newton steps, for every target at once.
 
@@ -22,14 +22,18 @@ def fit_poisson_glm_newton(X, Y, alpha=0.0, gradient_tol=1e-8, max_iter=50, devi
         X: (T, p) design matrix without an intercept column
         Y: (T, N) or (T,) spike counts
         alpha: L2 penalty; a scalar or one value per target, as in fit_poisson_glm_lbfgs.
-            A 2D array (n_alphas, 1) or (n_alphas, N) fits a whole grid in one call.
+            A 2D array (n_alphas, 1) or (n_alphas, N) is a grid, and all of it is fit in one call.
         gradient_tol: largest allowed entry of the gradient of each target's own mean loss plus
             penalty. This is not the tol of the other optimizers, which is a change of the loss.
+            It is absolute: use a smaller value for very small values in X, and a larger one for very large
+            values (a column with a standard deviation in the thousands).
+        raise_on_failure: if False, print a warning and return NaN for a fit that does not converge
 
     Returns:
         W (p, N) and b (N,) in float64; for a 2D alpha W (n_alphas, p, N) and b (n_alphas, N)
 
     Raises ValueError for unusable data and RuntimeError if any fit does not reach gradient_tol.
+    With alpha 0 and a column that separates the spikes there is no optimum, and W is only large.
     """
     X = np.asarray(X)
     Y = np.asarray(Y, dtype=np.float64)
@@ -70,19 +74,20 @@ def fit_poisson_glm_newton(X, Y, alpha=0.0, gradient_tol=1e-8, max_iter=50, devi
     penalty[-1] = 0
 
     def evaluate(w, fits, hessian=False):
-        """Loss and gradient of some fits (float64); or, with hessian=True, their Hessians."""
+        """Loss and gradient of some fits; or, with hessian=True, their Hessians."""
         loss, gradient = torch.zeros(len(fits), **f64), torch.zeros(p + 1, len(fits), **f64)
         H = torch.zeros(len(fits), p + 1, p + 1, **f64) if hessian else None
+        precise = exact[fits].tolist()
         for start in range(0, T, chunk):
             rows = slice(start, start + chunk)
             c = x[rows].double() - center
-            c = torch.cat([c.masked_fill_(constant, 0), torch.ones(len(c), 1, **f64)], 1)
+            c = torch.cat([c, torch.ones(len(c), 1, **f64)], 1)
             eta = c @ w
             mu = torch.exp(eta)
             if H is not None:
-                c = c.float()  # an inexact Hessian costs steps, not accuracy
-                for k, root in enumerate(mu.sqrt().float().T):
-                    r = c * root[:, None]
+                c32, root = c.float(), mu.sqrt()
+                for k in range(len(fits)):
+                    r = c * root[:, k, None] if precise[k] else c32 * root[:, k, None].float()
                     H[k] += r.T @ r
                 continue
             t = y[rows][:, target[fits]]
@@ -96,12 +101,16 @@ def fit_poisson_glm_newton(X, Y, alpha=0.0, gradient_tol=1e-8, max_iter=50, devi
     w = torch.zeros(p + 1, len(target), **f64)
     w[-1] = torch.log(y.mean(0))[target]
     size = 8 * max((p + 1) ** 2, min(T, chunk))
+    # The gradient is always float64. A float32 Hessian is faster and only costs steps, but on an
+    # ill-conditioned design its step can fail: that fit then gets a float64 Hessian.
+    exact = torch.zeros(len(target), dtype=torch.bool, device=device)
+    stuck = exact.clone()
     failed = []
     for block in torch.arange(len(target), device=device).split(max(1, MAX_BYTES // size)):
         v = w[:, block]
         loss, gradient = evaluate(v, block)
         for _ in range(max_iter):
-            left = torch.nonzero(~(gradient.abs().amax(0) <= gradient_tol))[:, 0]  # a NaN is left
+            left = torch.nonzero(~(gradient.abs().amax(0) <= gradient_tol) & ~stuck[block])[:, 0]  # a NaN is left
             if len(left) == 0:
                 break
             H = evaluate(v[:, left], block[left], hessian=True)
@@ -109,9 +118,11 @@ def fit_poisson_glm_newton(X, Y, alpha=0.0, gradient_tol=1e-8, max_iter=50, devi
             H.diagonal(dim1=1, dim2=2)[:, :-1] += constant.double()  # weight 0 for a constant column
             L, info = torch.linalg.cholesky_ex(H)
             del H
-            left, L = left[info == 0], L[info == 0]  # a singular fit stays where it is and fails below
+            bad = block[left[info != 0]]
+            stuck[bad], exact[bad] = exact[bad], True
+            left, L = left[info == 0], L[info == 0]
             if len(left) == 0:
-                break
+                continue
             g = gradient[:, left]
             step = -torch.cholesky_solve(g.T[..., None], L)[..., 0].T
             slope, scale = (g * step).sum(0), 1.0
@@ -126,14 +137,20 @@ def fit_poisson_glm_newton(X, Y, alpha=0.0, gradient_tol=1e-8, max_iter=50, devi
                 todo, scale = todo[~good], scale / 2
                 if len(todo) == 0:
                     break
+            bad = block[left[todo]]
+            stuck[bad], exact[bad] = exact[bad], True
         w[:, block] = v
         failed += block[~(gradient.abs().amax(0) <= gradient_tol)].tolist()
     if failed:
         pairs = [(float(alphas.flat[k]), k % N) for k in failed[:10]]
-        raise RuntimeError(
+        message = (
             f"{len(failed)} of {len(target)} fits did not reach gradient_tol={gradient_tol:g}; first (alpha, target): "
-            f"{pairs}. Use a larger alpha, or remove collinear columns if alpha is 0."
+            f"{pairs}. Use a larger alpha, remove collinear columns, or scale columns with very large values."
         )
+        if raise_on_failure:
+            raise RuntimeError(message)
+        print(f"WARNING: {message}")
+        w[:, failed] = float("nan")
     w[-1] -= center @ w[:-1]
     w = w.T.reshape(len(alphas), N, p + 1).cpu().numpy()
     W, b = w[..., :-1].swapaxes(1, 2), w[..., -1]

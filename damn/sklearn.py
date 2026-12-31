@@ -28,7 +28,7 @@ class PoissonGLM(BaseEstimator, RegressorMixin):
         random_state=None,
         **optimizer_kwargs
     ):
-        if alpha == "find":
+        if isinstance(alpha, str) and alpha == "find":
             fit_alpha = True
             alpha_grid = np.logspace(-8, 1, 10) if alpha_grid is None else alpha_grid
         else:
@@ -164,7 +164,7 @@ class PoissonGLM(BaseEstimator, RegressorMixin):
         Returns log-likelihood (higher is better, sklearn-style).
         """
         X = np.asarray(X)
-        Y = np.asarray(Y)
+        Y = np.asarray(Y).reshape(len(X), -1)
 
         eta = X @ self.coef_ + self.intercept_
         eta = np.clip(eta, -8, 8)

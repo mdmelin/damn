@@ -42,22 +42,31 @@ def _sanitize_val_losses(val_losses, context):
 
 def _newton_grid(X, Y, alpha_grid, val_inds, device, **newton_kwargs):
     """Fit the whole alpha grid at once; return for each alpha what fit_poisson_glm_lbfgs returns."""
+    Y = Y[:, None] if Y.ndim == 1 else Y
     train = np.ones(len(X), dtype=bool)
     train[val_inds] = False
-    Ws, bs = fit_poisson_glm_newton(X[train], Y[train], np.reshape(alpha_grid, (-1, 1)), device=device, **newton_kwargs)
+    data = [(X[rows], Y[rows]) for rows in (train, val_inds)]
+    X_train, Y_train = data[0]
+
+    # A target without training spikes has no optimum; it gets the start of the other optimizers.
+    active = Y_train.sum(axis=0) > 0
+    if not active.all():
+        print(f"WARNING: no training spikes for targets {np.flatnonzero(~active)}; their weights are 0.")
+    Ws = np.zeros((len(alpha_grid), X.shape[1], Y.shape[1]))
+    bs = np.full((len(alpha_grid), Y.shape[1]), np.log(1e-8))
+    scale = Y.shape[1] / active.sum() if active.any() else 1  # the penalty depends on the number of targets
+    Ws[..., active], bs[:, active] = fit_poisson_glm_newton(
+        X_train, Y_train[:, active], np.reshape(alpha_grid, (-1, 1)) * scale, device=device, **{"raise_on_failure": False, **newton_kwargs}
+    )
     results = []
     for alpha, W, b in zip(alpha_grid, Ws, bs):
-        penalty = alpha * np.sum(W**2)
         parts = []
-        for rows in (train, val_inds):
-            y = Y[rows]
-            eta = X[rows] @ W + b
-            rate = np.exp(eta)
-            loss = np.sum(rate - y * eta, axis=0)
-            mean = y.mean(axis=0, keepdims=True)
+        for x, y in data:
+            eta = x @ W + b
+            loss = np.sum(np.exp(eta) - y * eta, axis=0)
+            mean = y.mean(axis=0)
             null = np.sum(mean - y * np.log(mean + 1e-12))
-            bps = (null - loss.sum()) / (y.sum() * np.log(2)) if y.sum() > 0 else np.nan
-            parts.append((loss, loss.sum() / y.size + penalty, bps))
+            parts.append((loss, loss.sum() / y.size + alpha * np.sum(W**2), (null - loss.sum()) / (y.sum() * np.log(2))))
         (train_loss, train_mean, train_bps), (val_loss, val_mean, val_bps) = parts
         results.append((W, b, [train_mean], [val_mean], [train_bps], [val_bps], train_loss, val_loss))
     return results
@@ -152,11 +161,7 @@ def fit_poisson_glm_best_alpha_per_target(
             train_bps_hist, val_bps_hist = result[4], result[5]
             val_loss_per_target = result[7] if len(result) > 7 else None
         elif newton_results is not None:
-            result = newton_results[i_alpha]
-            W, b = result[0], result[1]
-            train_loss_hist, val_loss_hist = result[2], result[3]
-            train_bps_hist, val_bps_hist = result[4], result[5]
-            val_loss_per_target = result[7]
+            W, b, train_loss_hist, val_loss_hist, train_bps_hist, val_bps_hist, _, val_loss_per_target = newton_results[i_alpha]
         else:
             raise ValueError("optimizer_type must be 'lbfgs', 'adam' or 'newton'")
 
@@ -298,11 +303,7 @@ def fit_poisson_glm_best_alpha(
             train_bps_hist, val_bps_hist = result[4], result[5]
             val_loss_per_target = result[7] if len(result) > 7 else None
         elif newton_results is not None:
-            result = newton_results[i_alpha]
-            W, b = result[0], result[1]
-            train_loss_hist, val_loss_hist = result[2], result[3]
-            train_bps_hist, val_bps_hist = result[4], result[5]
-            val_loss_per_target = result[7]
+            W, b, train_loss_hist, val_loss_hist, train_bps_hist, val_bps_hist, _, val_loss_per_target = newton_results[i_alpha]
         else:
             raise ValueError("optimizer_type must be 'lbfgs', 'adam' or 'newton'")
 

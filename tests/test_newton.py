@@ -21,8 +21,9 @@ def data():
 
 class NewtonTest(unittest.TestCase):
     def test_matches_sklearn(self):
-        for offset in (0, 3000):
+        for offset in (0, 1e5):
             X, Y = data()
+            X = X.astype(np.float64)
             X[:, 1] += offset
             X[:, 4] = 7  # constant
             alphas = np.array([1e-1, 1e-4, 1e-7])
@@ -71,15 +72,65 @@ class NewtonTest(unittest.TestCase):
         model = PoissonGLM("newton", alpha="find", per_target_alpha=True, device="cpu", random_state=0).fit(X, Y)
         self.assertEqual(model.predict(X).shape, Y.shape)
 
+    def test_ill_conditioned(self):
+        """A float32 Hessian is not enough here; the fits must go on with float64."""
+        rng = np.random.default_rng(0)
+        a = rng.normal(size=2000)
+        X = np.column_stack([a, a + 1e-5 * rng.normal(size=2000), np.full(2000, 7.0)])  # the constant needs weight 0
+        Y = rng.poisson(np.exp(0.5 * a))
+        W, b = fit_poisson_glm_newton(X, Y, 0.0, device="cpu")
+        r = np.exp(X @ W + b)[:, 0] - Y
+        self.assertLess(np.abs((X - X.mean(0)).T @ r / len(Y)).max(), 1e-7)
+        self.assertEqual(W[2, 0], 0)
+
+    def test_line_search(self):
+        """The first full Newton step would give a rate of exp(thousands) in row 0."""
+        X = np.zeros((4000, 1))
+        X[0] = 1
+        Y = np.random.default_rng(0).poisson(0.1, 4000)
+        Y[0] = 1000
+        W, b = fit_poisson_glm_newton(X, Y, 0.0, device="cpu")
+        np.testing.assert_allclose(np.exp(b[0] + W[0, 0]), 1000, rtol=1e-4)
+        np.testing.assert_allclose(np.exp(b[0]), Y[1:].mean(), rtol=1e-4)
+
+    def test_search_with_1d_and_silent_targets(self):
+        X, Y = data()
+        grid = np.logspace(-6, 0, 4)
+
+        def search(function, Y):
+            np.random.seed(0)
+            return function(X, Y, "newton", alpha_grid=grid, device="cpu")
+
+        for function in (fit_poisson_glm_best_alpha, fit_poisson_glm_best_alpha_per_target):
+            (W, b, alpha, _), (W2, b2, alpha2, _) = search(function, Y[:, 0]), search(function, Y[:, :1])
+            np.testing.assert_array_equal(alpha, alpha2)
+            np.testing.assert_array_equal(W, W2)
+        model = PoissonGLM("newton", alpha=1e-3, device="cpu").fit(X, Y[:, 0])
+        self.assertAlmostEqual(model.score(X, Y[:, 0]), model.score(X, Y[:, :1]))
+        # a silent target changes the number of targets, and so the meaning of alpha, but not the search
+        silent = np.column_stack([Y[:, 0], np.zeros(len(Y))])
+        W, b, alpha, history = search(fit_poisson_glm_best_alpha_per_target, silent)
+        np.testing.assert_array_equal(W[:, 1], 0)
+        self.assertAlmostEqual(b[1], np.log(1e-8))
+        np.random.seed(0)
+        train = np.setdiff1d(np.arange(len(X)), np.random.choice(len(X), size=len(X) // 10, replace=False))
+        direct = fit_poisson_glm_newton(X[train], Y[train, 0], 2 * alpha[0], device="cpu")[0]
+        np.testing.assert_allclose(W[:, 0], direct[:, 0], atol=1e-6)
+
     def test_errors(self):
         X, Y = data()
         bad = X.copy()
         bad[3, 2] = np.nan
-        for x, y in ((bad, Y), (X, Y * 0), (X, -Y)):
-            with self.assertRaises(ValueError):
+        silent = Y.copy()
+        silent[:, 1] = 0
+        for x, y, message in ((bad, Y, "non-finite"), (X, silent, r"\[1\]"), (X, -Y, "negative")):
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
                 fit_poisson_glm_newton(x, y, 1e-3, device="cpu")
-        with self.assertRaises(RuntimeError):
-            fit_poisson_glm_newton(X, Y, 1e-3, max_iter=1, device="cpu")
+        alpha = np.array([1e9, 1e-3, 1e9])  # only the second target needs more than one step
+        with self.assertRaisesRegex(RuntimeError, r"1 of 3 fits .*\[\(0.001, 1\)\]"):
+            fit_poisson_glm_newton(X, Y, alpha, max_iter=1, gradient_tol=1e-6, device="cpu")
+        W, b = fit_poisson_glm_newton(X, Y, alpha, max_iter=1, gradient_tol=1e-6, device="cpu", raise_on_failure=False)
+        np.testing.assert_array_equal(np.isnan(W).all(axis=0), [False, True, False])
 
 
 if __name__ == "__main__":

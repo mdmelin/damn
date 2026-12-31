@@ -44,6 +44,7 @@ def newton(X, Y, alphas):
 
 def lbfgs(patience):
     def fit(X, Y, alphas):
+        torch.manual_seed(0)  # the random start
         with contextlib.redirect_stdout(io.StringIO()):
             r = [fit_poisson_glm_lbfgs(X, Y, alpha=a, early_stopping="train", patience=patience, device=DEVICE, seed=0) for a in alphas]
         return np.stack([q[0] for q in r]), np.stack([q[1] for q in r])
