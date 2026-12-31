@@ -24,6 +24,7 @@ import torch
 import numpy as np
 from .optim.adam import fit_poisson_glm_adam as _fit_poisson_glm_adam_impl
 from .optim.lbfgs import fit_poisson_glm_lbfgs as _fit_poisson_glm_lbfgs_impl
+from .optim.newton import fit_poisson_glm_newton
 from .optim.common import resolve_torch_device
 from .optim.common import CLAMP as CLAMP
 
@@ -39,10 +40,33 @@ def _sanitize_val_losses(val_losses, context):
         )
     return np.where(finite_mask, losses, np.inf), finite_mask
 
+def _newton_grid(X, Y, alpha_grid, val_inds, device, **newton_kwargs):
+    """Fit the whole alpha grid at once; return for each alpha what fit_poisson_glm_lbfgs returns."""
+    train = np.ones(len(X), dtype=bool)
+    train[val_inds] = False
+    Ws, bs = fit_poisson_glm_newton(X[train], Y[train], np.reshape(alpha_grid, (-1, 1)), device=device, **newton_kwargs)
+    results = []
+    for alpha, W, b in zip(alpha_grid, Ws, bs):
+        penalty = alpha * np.sum(W**2)
+        parts = []
+        for rows in (train, val_inds):
+            y = Y[rows]
+            eta = X[rows] @ W + b
+            rate = np.exp(eta)
+            loss = np.sum(rate - y * eta, axis=0)
+            mean = y.mean(axis=0, keepdims=True)
+            null = np.sum(mean - y * np.log(mean + 1e-12))
+            bps = (null - loss.sum()) / (y.sum() * np.log(2)) if y.sum() > 0 else np.nan
+            parts.append((loss, loss.sum() / y.size + penalty, bps))
+        (train_loss, train_mean, train_bps), (val_loss, val_mean, val_bps) = parts
+        results.append((W, b, [train_mean], [val_mean], [train_bps], [val_bps], train_loss, val_loss))
+    return results
+
+
 def fit_poisson_glm_best_alpha_per_target(
     X,
     Y,
-    optimizer_type="lbfgs",         # "lbfgs" or "adam"
+    optimizer_type="lbfgs",         # "lbfgs", "adam" or "newton"
     alpha_grid=None,                # list or array of candidate alphas
     max_epochs=1000,
     val_fraction=0.1,
@@ -54,9 +78,12 @@ def fit_poisson_glm_best_alpha_per_target(
     **fit_kwargs                    # extra kwargs to pass to the optimizer-specific fit function
 ):
     """
-    Fit a Poisson GLM using either LBFGS or Adam and select the best alpha
+    Fit a Poisson GLM using LBFGS, Adam or Newton and select the best alpha
     based on validation loss. Unlike fit_poisson_glm_best_alpha(), this function
     will find an array of best alphas, one per each target in the regrssion.
+
+    "newton" fits the whole grid in one call and always goes to the optimum, so max_epochs,
+    early_stopping, patience, tol and warm_start do not apply to it (see fit_poisson_glm_newton).
 
     Returns:
         best_W, best_b: parameters for best alpha
@@ -77,7 +104,11 @@ def fit_poisson_glm_best_alpha_per_target(
     Ws, bs, val_losses = [],[],[]
     history = {}
     W, b = None, None # for warm starting across alphas
-    for alpha in alpha_grid:
+    newton_results = None
+    if optimizer_type.lower() == "newton":
+        newton_results = _newton_grid(X, Y, alpha_grid, val_inds, device, **fit_kwargs)
+
+    for i_alpha, alpha in enumerate(alpha_grid):
         print(f"\n--- Trying alpha = {alpha} ---")
 
         if optimizer_type.lower() == "lbfgs":
@@ -120,8 +151,14 @@ def fit_poisson_glm_best_alpha_per_target(
             train_loss_hist, val_loss_hist = result[2], result[3]
             train_bps_hist, val_bps_hist = result[4], result[5]
             val_loss_per_target = result[7] if len(result) > 7 else None
+        elif newton_results is not None:
+            result = newton_results[i_alpha]
+            W, b = result[0], result[1]
+            train_loss_hist, val_loss_hist = result[2], result[3]
+            train_bps_hist, val_bps_hist = result[4], result[5]
+            val_loss_per_target = result[7]
         else:
-            raise ValueError("optimizer_type must be 'lbfgs' or 'adam'")
+            raise ValueError("optimizer_type must be 'lbfgs', 'adam' or 'newton'")
 
         if val_loss_per_target is None:
             raise ValueError("Expected per-target validation loss but received None.")
@@ -173,7 +210,7 @@ def fit_poisson_glm_best_alpha_per_target(
 def fit_poisson_glm_best_alpha(
     X,
     Y,
-    optimizer_type="lbfgs",         # "lbfgs" or "adam"
+    optimizer_type="lbfgs",         # "lbfgs", "adam" or "newton"
     alpha_grid=None,                # list or array of candidate alphas
     max_epochs=100,
     val_fraction=0.1,
@@ -185,8 +222,11 @@ def fit_poisson_glm_best_alpha(
     **fit_kwargs                    # extra kwargs to pass to the optimizer-specific fit function
 ):
     """
-    Fit a Poisson GLM using either LBFGS or Adam and select the best alpha
+    Fit a Poisson GLM using LBFGS, Adam or Newton and select the best alpha
     based on validation loss.
+
+    "newton" fits the whole grid in one call and always goes to the optimum, so max_epochs,
+    early_stopping, patience, tol and warm_start do not apply to it (see fit_poisson_glm_newton).
 
     Returns:
         best_W, best_b: parameters for best alpha
@@ -210,7 +250,11 @@ def fit_poisson_glm_best_alpha(
     history = {}
     W, b = None, None  # for warm starting across alphas
 
-    for alpha in alpha_grid:
+    newton_results = None
+    if optimizer_type.lower() == "newton":
+        newton_results = _newton_grid(X, Y, alpha_grid, val_inds, device, **fit_kwargs)
+
+    for i_alpha, alpha in enumerate(alpha_grid):
         print(f"\n--- Trying alpha = {alpha} ---")
 
         if optimizer_type.lower() == "lbfgs":
@@ -253,8 +297,14 @@ def fit_poisson_glm_best_alpha(
             train_loss_hist, val_loss_hist = result[2], result[3]
             train_bps_hist, val_bps_hist = result[4], result[5]
             val_loss_per_target = result[7] if len(result) > 7 else None
+        elif newton_results is not None:
+            result = newton_results[i_alpha]
+            W, b = result[0], result[1]
+            train_loss_hist, val_loss_hist = result[2], result[3]
+            train_bps_hist, val_bps_hist = result[4], result[5]
+            val_loss_per_target = result[7]
         else:
-            raise ValueError("optimizer_type must be 'lbfgs' or 'adam'")
+            raise ValueError("optimizer_type must be 'lbfgs', 'adam' or 'newton'")
 
         if val_loss_per_target is None:
             raise ValueError("Expected per-target validation loss but received None.")

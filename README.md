@@ -159,8 +159,10 @@ Available in `damn/fit.py`:
 
 - `fit_poisson_glm_lbfgs`: full-batch optimizer, generally fastest if data fits VRAM
 - `fit_poisson_glm_adam`: minibatch optimizer for larger datasets
+- `fit_poisson_glm_newton`: ridge fits to the exact optimum, for all targets and a whole grid of alphas at once; for designs with up to about a thousand columns
 - `fit_poisson_glm_best_alpha`: choose one best L2 penalty from grid
 - `fit_poisson_glm_best_alpha_per_target`: choose one alpha per output target
+- `optimizer_type="newton"` in the two functions above and in `PoissonGLM` uses the Newton fit
 - `choose_optimizer`: heuristic helper for LBFGS vs Adam choice
 
 ### sklearn wrapper
