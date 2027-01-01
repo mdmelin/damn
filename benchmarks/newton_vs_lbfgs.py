@@ -1,6 +1,7 @@
-"""Newton against L-BFGS on synthetic spike counts: time, memory and distance from the optimum.
+"""Newton against L-BFGS, and on a CPU scikit-learn, on synthetic spike counts: time, memory and distance from the optimum.
 
-python benchmarks/newton_vs_lbfgs.py [cuda|cpu]     (about 5 minutes on an RTX A4000)
+python benchmarks/newton_vs_lbfgs.py [cuda|cpu]
+About 10 minutes on an RTX A4000, more than 2 hours on 4 CPU cores (OMP_NUM_THREADS=4).
 
 gap: largest objective above the lowest of the fits, in bits/spike, over all targets and alphas.
 gradient: largest entry of the float64 gradient of each target's mean loss plus penalty.
@@ -12,6 +13,8 @@ import time
 
 import numpy as np
 import torch
+from joblib import Parallel, delayed, parallel_config
+from sklearn.linear_model import PoissonRegressor
 
 from damn.fit import fit_poisson_glm_lbfgs, fit_poisson_glm_newton
 
@@ -21,8 +24,7 @@ CASES = [  # rows, columns, targets, alphas, spikes per bin
     (300_000, 90, 1, GRID, 0.005),
     (300_000, 90, 32, GRID[7:8], 0.005),
     (300_000, 90, 32, GRID, 0.005),
-    (300_000, 90, 32, GRID[7:8], 0.05),
-    (50_000, 500, 1, GRID, 0.005),
+    (300_000, 90, 200, GRID, 0.005),
     (50_000, 1000, 32, GRID[7:8], 0.005),
     (400_000, 700, 50, GRID[7:8], 1.0),  # the size of examples/2_fit_poisson_glm_gpu.ipynb
 ]
@@ -42,12 +44,30 @@ def newton(X, Y, alphas):
     return fit_poisson_glm_newton(X, Y, alphas[:, None], device=DEVICE)
 
 
-def lbfgs(patience):
+def lbfgs(X, Y, alphas):
+    torch.manual_seed(0)  # the random start
+    with contextlib.redirect_stdout(io.StringIO()):
+        r = [fit_poisson_glm_lbfgs(X, Y, alpha=a, early_stopping="train", device=DEVICE, seed=0) for a in alphas]
+    return np.stack([q[0] for q in r]), np.stack([q[1] for q in r])
+
+
+def sklearn_path(solver, X, y, alphas):
+    """One target: each alpha starts from the fit of the one before (GRID goes from strong to weak)."""
+    model = PoissonRegressor(solver=solver, tol=1e-8, max_iter=10_000, warm_start=True)
+    path = []
+    for a in alphas:
+        model.set_params(alpha=a).fit(X, y)
+        path.append((model.coef_.copy(), model.intercept_))
+    return path
+
+
+def sklearn(solver):
     def fit(X, Y, alphas):
-        torch.manual_seed(0)  # the random start
-        with contextlib.redirect_stdout(io.StringIO()):
-            r = [fit_poisson_glm_lbfgs(X, Y, alpha=a, early_stopping="train", patience=patience, device=DEVICE, seed=0) for a in alphas]
-        return np.stack([q[0] for q in r]), np.stack([q[1] for q in r])
+        """One core for each target; a single target gets all cores."""
+        X, N = X.astype(np.float64), Y.shape[1]  # with float32, the gradient cannot reach tol
+        with parallel_config("loky", n_jobs=min(N, torch.get_num_threads()), inner_max_num_threads=1):
+            r = Parallel()(delayed(sklearn_path)(solver, X, y, 2 * N * alphas) for y in Y.T)
+        return np.array([[w for w, _ in path] for path in r]).transpose(1, 2, 0), np.array([[b for _, b in path] for path in r]).T
     return fit
 
 
@@ -63,8 +83,10 @@ def check(X, Y, alphas, W, b):
 
 
 def main():
-    warm = simulate(1000, 5, 2, 0.1)
-    methods = {"Newton": newton, "L-BFGS": lbfgs(10), "L-BFGS, patience=1": lbfgs(1)}
+    warm = simulate(1000, 5, 32, 0.1)  # also starts the scikit-learn workers
+    methods = {"DAMN Newton": newton, "DAMN L-BFGS": lbfgs}
+    if DEVICE == "cpu":
+        methods |= {"scikit-learn newton-cholesky": sklearn("newton-cholesky"), "scikit-learn lbfgs": sklearn("lbfgs")}
     for f in methods.values():
         f(*warm, GRID[7:8])
     print("| rows | columns | targets | alphas | spikes/bin | method | seconds | GPU GB | gradient | gap |\n|" + "---|" * 10)
@@ -76,7 +98,7 @@ def main():
                 torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats()
             times = []
-            for _ in range(3):
+            for _ in range(3 if DEVICE == "cuda" else 1):
                 t = time.perf_counter()
                 W, b = f(X, Y, alphas)
                 times.append(time.perf_counter() - t)
