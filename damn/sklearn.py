@@ -1,6 +1,6 @@
 import numpy as np
 from sklearn.base import BaseEstimator, RegressorMixin
-from .fit import fit_poisson_glm_adam, fit_poisson_glm_lbfgs, fit_poisson_glm_best_alpha, fit_poisson_glm_best_alpha_per_target
+from .fit import fit_poisson_glm_adam, fit_poisson_glm_lbfgs, fit_poisson_glm_newton, fit_poisson_glm_best_alpha, fit_poisson_glm_best_alpha_per_target
 
 '''SKLearn compatible wrapper for functions in fit.py.'''
 
@@ -11,7 +11,7 @@ class PoissonGLM(BaseEstimator, RegressorMixin):
 
     def __init__(
         self,
-        optimizer_type="lbfgs",   # "lbfgs" or "adam"
+        optimizer_type="lbfgs",   # "lbfgs", "adam" or "newton"
         alpha=0.0, # a float, array or "find"
         alpha_grid=None,
         max_epochs=1000,
@@ -28,7 +28,7 @@ class PoissonGLM(BaseEstimator, RegressorMixin):
         random_state=None,
         **optimizer_kwargs
     ):
-        if alpha == "find":
+        if isinstance(alpha, str) and alpha == "find":
             fit_alpha = True
             alpha_grid = np.logspace(-8, 1, 10) if alpha_grid is None else alpha_grid
         else:
@@ -132,8 +132,16 @@ class PoissonGLM(BaseEstimator, RegressorMixin):
                     device=self.device,
                     **self.optimizer_kwargs
                 )
+            elif self.optimizer_type.lower() == "newton":
+                # uses all rows: no validation split, early stopping or tol
+                W, b = fit_poisson_glm_newton(
+                    X, Y,
+                    alpha=self.alpha,
+                    device=self.device,
+                    **self.optimizer_kwargs
+                )
             else:
-                raise ValueError("optimizer_type must be 'lbfgs' or 'adam'")
+                raise ValueError("optimizer_type must be 'lbfgs', 'adam' or 'newton'")
 
             self.alpha_ = self.alpha
 
