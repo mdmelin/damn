@@ -6,6 +6,7 @@ import unittest
 import unittest.mock
 
 import numpy as np
+import torch
 from sklearn.linear_model import PoissonRegressor
 
 from damn.fit import fit_poisson_glm_best_alpha, fit_poisson_glm_best_alpha_per_target, fit_poisson_glm_lbfgs, fit_poisson_glm_newton
@@ -13,6 +14,7 @@ from damn.optim import newton
 from damn.sklearn import PoissonGLM
 
 GRID = np.logspace(-6, 0, 4)
+DEVICES = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
 
 
 def data():
@@ -21,9 +23,9 @@ def data():
     return X, rng.poisson(np.exp(X @ rng.normal(0, 0.3, (5, 3)) - 2.5))
 
 
-def search(function, X, Y, grid=GRID, kind="newton"):
+def search(function, X, Y, grid=GRID, kind="newton", device="cpu"):
     np.random.seed(0)  # the same validation rows
-    return function(X, Y, kind, alpha_grid=grid, device="cpu")
+    return function(X, Y, kind, alpha_grid=grid, device=device)
 
 
 class NewtonTest(unittest.TestCase):
@@ -83,10 +85,11 @@ class NewtonTest(unittest.TestCase):
         a = rng.normal(size=2000)
         X = np.column_stack([a, a + 1e-5 * rng.normal(size=2000), np.full(2000, 7.0)])  # the constant needs weight 0
         Y = rng.poisson(np.exp(0.5 * a))
-        W, b = fit_poisson_glm_newton(X, Y, 0.0, device="cpu")
-        r = np.exp(X @ W + b)[:, 0] - Y
-        self.assertLess(np.abs((X - X.mean(0)).T @ r / len(Y)).max(), 1e-7)
-        self.assertEqual(W[2, 0], 0)
+        for device in DEVICES:
+            W, b = fit_poisson_glm_newton(X, Y, 0.0, device=device)
+            r = np.exp(X @ W + b)[:, 0] - Y
+            self.assertLess(np.abs((X - X.mean(0)).T @ r / len(Y)).max(), 1e-7)
+            self.assertEqual(W[2, 0], 0)
 
     def test_line_search(self):
         """The first full Newton step would give a rate of exp(thousands) in row 0."""
@@ -117,6 +120,14 @@ class NewtonTest(unittest.TestCase):
         np.testing.assert_allclose(2 * alpha[:1], alpha1)
         with self.assertRaisesRegex(ValueError, "negative"):  # not a silent target
             search(fit_poisson_glm_best_alpha_per_target, X, -Y)
+
+    @unittest.skipUnless("cuda" in DEVICES, "needs a CUDA GPU")
+    def test_gpu_matches_cpu(self):
+        X, Y = data()
+        (W, b, alpha, _), (W2, b2, alpha2, _) = (search(fit_poisson_glm_best_alpha_per_target, X, Y, device=d) for d in DEVICES)
+        np.testing.assert_array_equal(alpha, alpha2)
+        np.testing.assert_allclose(W, W2, atol=1e-5)
+        np.testing.assert_allclose(b, b2, atol=1e-5)
 
     def test_errors(self):
         X, Y = data()
