@@ -159,7 +159,7 @@ Available in `damn/fit.py`:
 
 - `fit_poisson_glm_lbfgs`: full-batch optimizer, generally fastest if data fits VRAM
 - `fit_poisson_glm_adam`: minibatch optimizer for larger datasets
-- `fit_poisson_glm_newton`: Newton solver for L2 penalties; fits all targets and a whole alpha grid in one call. Useful for alpha searches on a GPU (`optimizer_type="newton"`)
+- `fit_poisson_glm_newton`: Newton solver for L2 penalties; fits all targets and a whole alpha grid in one call. Useful for alpha searches with few targets and up to about 100 columns (`optimizer_type="newton"`)
 - `fit_poisson_glm_best_alpha`: choose one best L2 penalty from grid
 - `fit_poisson_glm_best_alpha_per_target`: choose one alpha per output target
 - `choose_optimizer`: heuristic helper for LBFGS vs Adam choice

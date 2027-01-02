@@ -1,7 +1,8 @@
 """Newton against L-BFGS, and on a CPU scikit-learn, on synthetic spike counts: time, memory and distance from the optimum.
 
 python benchmarks/newton_vs_lbfgs.py [cuda|cpu]
-About 10 minutes on an RTX A4000, more than 2 hours on 4 CPU cores (OMP_NUM_THREADS=4).
+About 5 minutes on an RTX A4000, 45 minutes on 4 CPU cores (OMP_NUM_THREADS=4). Run it on a quiet machine:
+other jobs on the CPU made L-BFGS 2 to 4 times slower, also on the GPU.
 
 gap: largest objective above the lowest of the fits, in bits/spike, over all targets and alphas.
 gradient: largest entry of the float64 gradient of each target's mean loss plus penalty.

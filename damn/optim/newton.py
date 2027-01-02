@@ -15,7 +15,7 @@ def fit_poisson_glm_newton(X, Y, alpha=0.0, gradient_tol=1e-8, max_iter=50, devi
     mean over time bins AND targets, but the penalty is a sum over targets. For one target this is
     sklearn's PoissonRegressor with alpha_sklearn = 2 * n_targets * alpha.
 
-    Each fit needs a p x p Hessian, so L-BFGS can be faster and needs less memory on a wide design.
+    Each fit needs a p x p Hessian, so L-BFGS is faster and needs less memory for many targets or a wide design.
 
     Args:
         X: (T, p) design matrix without an intercept column
